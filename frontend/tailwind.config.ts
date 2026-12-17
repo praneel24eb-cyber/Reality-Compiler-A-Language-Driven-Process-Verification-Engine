@@ -6,21 +6,21 @@ export default {
     extend: {
       colors: {
         primary: {
-          50: '#edf7f5', 100: '#d0ede8', 200: '#a3dbd3', 300: '#6ec4b8',
-          400: '#3ba99b', 500: '#157d70', 600: '#11655a', 700: '#0d4e45',
-          800: '#0a3832', 900: '#062420',
+          50: '#e8eaf1', 100: '#dce0eb', 200: '#b0aec6', 300: '#8293ad',
+          400: '#526d87', 500: '#1f2430', 600: '#2e3546', 700: '#344b65',
+          800: '#293951', 900: '#1f2430',
         },
-        surface: { 50: '#fcfdf9', 100: '#f6f7f3', 200: '#edf1e9', 300: '#dfe6df', 400: '#c6d3c4' },
+        surface: { 50: '#faf7f4', 100: '#f1ecea', 200: '#eae2de', 300: '#d7cdc9', 400: '#938b90' },
         sidebar: { DEFAULT: '#142e2b', light: '#1d3d38', hover: '#24473f', active: '#31584d' },
-        ink: '#203330',
-        muted: '#677973',
-        'accent-green': '#bada9e',
+        ink: '#1f2430',
+        muted: '#5b5a62',
+        'accent-green': '#4c6165',
       },
       fontFamily: { sans: ['Inter', '-apple-system', 'BlinkMacSystemFont', 'Segoe UI', 'sans-serif'] },
       boxShadow: {
-        card: '0 2px 8px rgba(32,51,48,0.06)',
-        'card-hover': '0 8px 24px rgba(32,51,48,0.10)',
-        glow: '0 0 20px rgba(21,125,112,0.15)',
+        card: '0 4px 18px rgba(31,36,48,0.07)',
+        'card-hover': '0 10px 26px rgba(31,36,48,0.13)',
+        glow: '0 8px 20px rgba(31,36,48,0.14)',
       },
       animation: {
         'fade-in': 'fadeIn 0.4s ease-out',

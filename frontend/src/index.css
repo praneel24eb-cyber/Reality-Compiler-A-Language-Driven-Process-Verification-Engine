@@ -14,7 +14,7 @@
 
 @layer components {
   .rc-card {
-    @apply bg-white rounded-xl border border-surface-300 shadow-card
+    @apply bg-surface-50 rounded-xl border border-surface-300 shadow-card
            transition-shadow duration-200 hover:shadow-card-hover;
   }
   .rc-badge {
@@ -26,7 +26,7 @@
            disabled:opacity-50 disabled:cursor-not-allowed;
   }
   .rc-btn-primary {
-    @apply rc-btn bg-primary-500 text-white border border-primary-500
+    @apply rc-btn bg-primary-500 text-[#f1ecea] border border-primary-500
            hover:bg-primary-600 active:bg-primary-700
            shadow-sm hover:shadow-glow;
   }
@@ -40,7 +40,7 @@
   }
   .rc-input {
     @apply w-full px-3.5 py-2.5 rounded-lg border border-surface-300
-           bg-white text-ink text-sm placeholder:text-muted/60
+           bg-surface-50 text-ink text-sm placeholder:text-muted/70
            focus:border-primary-400 focus:ring-2 focus:ring-primary-100
            transition-colors duration-150;
   }
@@ -51,6 +51,11 @@
 }
 
 /* ReactFlow overrides */
+@keyframes workflow-node-pop {
+  from { opacity: 0; transform: scale(0.82) translateY(12px); }
+  to { opacity: 1; transform: scale(1) translateY(0); }
+}
+.workflow-node-pop { animation: workflow-node-pop 350ms ease-out both; }
 .react-flow__node { font-family: Inter, -apple-system, sans-serif !important; }
 .react-flow__minimap { border-radius: 12px !important; border: 1px solid #dfe6df !important; }
 .react-flow__controls { border-radius: 10px !important; border: 1px solid #dfe6df !important; box-shadow: 0 2px 8px rgba(32,51,48,0.08) !important; }

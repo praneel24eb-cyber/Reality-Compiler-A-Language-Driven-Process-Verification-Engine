@@ -41,6 +41,28 @@ and requires Streamlit 1.51 or newer.
 
 ## Local startup
 
+The React SOP Inbox accepts text PDFs and UTF-8 text up to 25 MB and 1,000,000
+extracted characters (PDFs up to 100 pages). Enter a company before upload.
+Original files and extracted text are stored in the database, and analysis runs
+in the background. The upload pipeline inventories distinct actionable procedures,
+then extracts up to three workflows concurrently using the connected model with
+low reasoning effort in ChatGPT mode. Each workflow receives a focused extraction
+and model self-review, followed by schema, source-evidence, and graph validation.
+This is not an independent second AI review. Invalid evidence receives one repair
+attempt; unresolved mandatory rules become visible findings rather than fabricated
+constraints. Completed workflows are saved incrementally even if another fails.
+The Inbox shows progress, downloads, retry actions, and a link to each workflow.
+Scanned PDFs require OCR before upload. Discovery covers all source text but does
+not guarantee an exhaustive inventory; human review is still required.
+
+Explorer groups saved workflows by company and SOP, with newer documents first
+and individual procedures in source order. Creation timestamps come from the database, are returned as UTC,
+and are displayed in IST with seconds. Existing records without company metadata
+appear under **Unassigned**. Apply `alembic upgrade head` before starting the updated
+backend. Interrupted analyses are marked for retry on restart; their source files
+remain saved. Provider context limits and extraction quality still depend on the
+selected model and document content.
+
 Install Python 3.11, then run from this directory:
 
 ```powershell
@@ -54,11 +76,14 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000 --no-access-log
 In a second activated terminal: `streamlit run ui/streamlit_app.py`.
 Open http://localhost:8501; API docs are at http://localhost:8000/docs.
 For local ChatGPT plan usage, open **ChatGPT Connection**, select **Continue with
-ChatGPT** and complete OpenAI's sign-in and permission screens. The connection page
+ChatGPT** and complete OpenAI's sign-in and permission screens. To switch accounts
+or workspaces, choose **Connect another account or workspace**. To use a prior
+registration, select its saved account on the Connection page. The connection page
 loads available models automatically; the first AI request also resolves a model
 if needed. An explicit model choice is remembered for that registration and reused
 only while still available. Otherwise, the first advertised model is selected.
-Account eligibility and usage limits apply.
+OpenAI controls plan usage eligibility. ChatGPT Free accounts cannot grant this
+connection permission to run AI requests.
 The callback requires the backend at `127.0.0.1:8000`. Windows sessions are encrypted
 with user-bound DPAPI and refresh automatically; restarting under the same Windows
 account preserves sign-in. Other operating systems currently use memory-only

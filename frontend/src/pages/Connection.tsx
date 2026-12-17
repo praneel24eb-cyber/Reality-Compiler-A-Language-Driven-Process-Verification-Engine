@@ -12,9 +12,11 @@ export default function Connection() {
   const [error, setError] = useState('');
   const [modelLoading, setModelLoading] = useState(false);
   const [chosen, setChosen] = useState<string | null>(null);
+  const savedAccounts = status?.registrations ?? [];
 
   const refresh = () => {
     setLoading(true);
+    setError('');
     getChatGPTStatus().then(s => { setStatus(s); setChosen(s.model); }).catch(e => setError(e.message)).finally(() => setLoading(false));
   };
   useEffect(refresh, []);
@@ -46,21 +48,22 @@ export default function Connection() {
   return (
     <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} className="space-y-6 max-w-2xl">
       <h1 className="text-3xl font-bold tracking-tight flex items-center gap-3">
-        <Link2 className="text-primary-500" /> ChatGPT Connection
+        <Link2 className="text-primary-500" /> Connection
       </h1>
-      <p className="text-sm text-muted">Connect your ChatGPT account to power SOP analysis and canvas chat. This uses your plan allowance.</p>
-
       {status && !status.enabled && (
         <div className="rc-card p-5 text-sm text-muted">Start the backend with LLM_PROVIDER=chatgpt on 127.0.0.1:8000.</div>
       )}
 
       {status?.enabled && (
         <div className="space-y-5">
+          {error && <ErrorCard message={error} />}
+          <p className="text-sm text-muted">SOP analysis and Canvas need ChatGPT plan usage. OpenAI does not grant this permission to ChatGPT Free accounts for this connection.</p>
+
           {/* Status card */}
           <div className={clsx('rc-card p-5 flex items-center gap-4', status.connected ? 'border-green-200' : 'border-surface-300')}>
             <div className={clsx('w-3 h-3 rounded-full', status.connected ? 'bg-green-500 animate-pulse' : 'bg-red-400')} />
             <div className="flex-1">
-              <p className="text-sm font-semibold">{status.connected ? 'Connected' : 'Not connected'}</p>
+              <p className="text-sm font-semibold">{status.connected ? 'ChatGPT connected' : 'ChatGPT not connected'}</p>
               {status.connected && status.account && <p className="text-xs text-muted mt-0.5">{status.account}</p>}
               {status.session_persistent && <p className="text-[10px] text-muted mt-1">🔒 Session protected on this device</p>}
               {status.storage_error && <p className="text-[10px] text-amber-600 mt-1">{status.storage_error}</p>}
@@ -70,17 +73,17 @@ export default function Connection() {
           </div>
 
           {/* Auth buttons */}
-          <div className="flex flex-wrap gap-3">
-            <a href="/auth/chatgpt/start" className="rc-btn-primary"><Wifi size={16} /> Continue with ChatGPT</a>
-            <a href="/auth/chatgpt/start?registration_id=new" className="rc-btn-ghost text-xs">Use a different account</a>
-          </div>
+          <a href="/auth/chatgpt/start?registration_id=new" className="rc-btn-primary">
+            <Wifi size={16} />
+            {savedAccounts.length > 0 ? 'Connect another account or workspace' : 'Continue with ChatGPT'}
+          </a>
 
           {/* Registrations */}
-          {status.registrations && status.registrations.length > 1 && (
+          {savedAccounts.length > 0 && (
             <div className="rc-card p-4 space-y-3">
-              <h3 className="text-xs font-semibold text-muted uppercase tracking-wider">Saved Registrations</h3>
-              {status.registrations.map(r => (
-                <a key={r.id} href={`/auth/chatgpt/start?registration_id=${r.id}`}
+              <h3 className="text-xs font-semibold text-muted uppercase tracking-wider">Reconnect a saved account</h3>
+              {savedAccounts.map(r => (
+                <a key={r.id} href={`/auth/chatgpt/start?registration_id=${encodeURIComponent(r.id)}`}
                   className="flex items-center gap-3 p-3 rounded-lg border border-surface-200 hover:border-primary-300 hover:bg-primary-50 transition-all">
                   <Radio size={14} className="text-primary-500" />
                   <span className="text-sm">{r.label} <span className="text-muted">(…{r.workspace_hint})</span></span>
@@ -119,7 +122,7 @@ export default function Connection() {
                   </button>
                 </div>
               ) : (
-                <p className="text-sm text-amber-600">No models available. Check ChatGPT permissions.</p>
+                <p className="text-sm text-amber-600">No models are available for this account. Check that this account and workspace can grant ChatGPT plan usage.</p>
               )}
 
               <p className="text-xs text-muted">Active model: <strong>{status.model || 'Not selected'}</strong></p>

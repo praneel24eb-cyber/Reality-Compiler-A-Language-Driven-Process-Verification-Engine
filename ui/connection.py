@@ -11,10 +11,7 @@ from ui.api_errors import request_error
 
 def connection_page() -> None:
     """Let the user authorize plan usage and select an advertised model."""
-    st.title("ChatGPT connection")
-    st.write(
-        "Connect your ChatGPT account to power SOP analysis and canvas chat. This local mode uses your plan allowance; account eligibility and limits apply."
-    )
+    st.title("Connection")
     base = os.getenv("API_URL", "http://127.0.0.1:8000")
     try:
         status_response = httpx.get(base + "/auth/chatgpt/status", timeout=10)
@@ -23,13 +20,14 @@ def connection_page() -> None:
         if not status.get("enabled"):
             st.info("Start the backend with LLM_PROVIDER=chatgpt on 127.0.0.1:8000.")
             return
-        st.link_button("Continue with ChatGPT", "http://127.0.0.1:8000/auth/chatgpt/start")
+        st.write("SOP analysis and Canvas need ChatGPT plan usage. OpenAI does not grant this permission to ChatGPT Free accounts for this connection.")
+
+        registrations = status.get("registrations", [])
         st.link_button(
-            "Use a different account or workspace",
+            "Connect another account or workspace" if registrations else "Continue with ChatGPT",
             "http://127.0.0.1:8000/auth/chatgpt/start?registration_id=new",
         )
-        registrations = status.get("registrations", [])
-        if len(registrations) > 1:
+        if registrations:
             labels = {
                 r["id"]: f"{r['label']} (registration …{r['workspace_hint']})"
                 for r in registrations
@@ -38,13 +36,10 @@ def connection_page() -> None:
                 "Saved ChatGPT registration", list(labels), format_func=lambda value: labels[value]
             )
             st.link_button(
-                "Continue with selected registration",
+                "Reconnect selected account",
                 "http://127.0.0.1:8000/auth/chatgpt/start?"
                 + urlencode({"registration_id": selected_registration}),
             )
-        st.caption(
-            "A saved registration is bound to its original workspace. Choose a different account or workspace to register it separately; workspace access still depends on OpenAI's permissions."
-        )
         st.caption(
             "Complete sign-in and review the permissions in the page that opens. On Windows, your session is encrypted for your Windows account and renewed automatically when allowed."
         )

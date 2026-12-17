@@ -53,6 +53,11 @@ export interface Finding {
 
 export interface Analysis {
   source: string;
+  title?: string | null;
+  document_id?: string | null;
+  workflow_order?: number | null;
+  quality_status?: 'unreviewed' | 'accepted' | 'needs_review';
+  quality_reasons?: string[];
   sentences: Sentence[];
   process: Process;
   findings: Finding[];
@@ -63,9 +68,22 @@ export interface Analysis {
   revision_reason?: string | null;
 }
 
+export interface SopAssessment {
+  procedures: AssessmentPoint[];
+  scenario: AssessmentPoint[];
+  gaps: AssessmentPoint[];
+  recommendations: AssessmentPoint[];
+}
+
+export interface AssessmentPoint {
+  text: string;
+  citations: string[];
+}
+
 export interface AnalysisResponse {
   id: string;
   created_at: string;
+  company?: string;
   analysis: Analysis;
 }
 
@@ -90,6 +108,7 @@ export interface Visual {
   note: string;
   nodes: VisualNode[];
   edges: VisualEdge[];
+  process?: Process | null;
 }
 
 export interface ChatMessage {
@@ -107,6 +126,8 @@ export interface ChatRequest {
 export interface ChatResponse {
   answer: string;
   visuals: Visual[];
+  sources?: import('./api').SearchHit[];
+  assessment?: SopAssessment | null;
 }
 
 export interface Draft {

@@ -11,15 +11,17 @@ interface Props {
   maxLength?: number;
   prompts?: string[];
   className?: string;
+  initialText?: string;
+  evidenceScoped?: boolean;
 }
 
-export default function ChatPanel({ messages, onSend, loading, error, maxLength = 6000, prompts, className }: Props) {
-  const [text, setText] = useState('');
+export default function ChatPanel({ messages, onSend, loading, error, maxLength = 6000, prompts, className, initialText = '', evidenceScoped = false }: Props) {
+  const [text, setText] = useState(initialText.slice(0, maxLength));
   const bottom = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
-    bottom.current?.scrollIntoView({ behavior: 'smooth' });
+    if (messages.length) bottom.current?.scrollIntoView({ block: 'nearest' });
   }, [messages]);
 
   const submit = () => {
@@ -44,7 +46,7 @@ export default function ChatPanel({ messages, onSend, loading, error, maxLength 
           <div className="text-center pt-8">
             <h3 className="text-lg font-semibold text-ink mb-2">Start with a question.</h3>
             <p className="text-sm text-muted mb-5">
-              I can explain your workflow, surface gaps, or map the ideas behind it.
+              {evidenceScoped ? 'Ask what the SOP says, explore a possible outcome, or identify improvements for review.' : 'I can explain your workflow, surface gaps, or map the ideas behind it.'}
             </p>
             {prompts && (
               <div className="flex flex-wrap justify-center gap-2">
@@ -103,6 +105,7 @@ export default function ChatPanel({ messages, onSend, loading, error, maxLength 
         className="p-3 border-t border-surface-200 space-y-2"
       >
         <textarea
+          aria-label="Question for Canvas"
           ref={inputRef}
           value={text}
           onChange={e => setText(e.target.value)}

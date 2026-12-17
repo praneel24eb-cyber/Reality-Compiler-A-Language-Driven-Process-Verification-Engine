@@ -123,7 +123,7 @@ def canvas_page() -> None:
                 for visual in reply["visuals"]:
                     for element in visual["nodes"] + visual["edges"]:
                         details = element.get("details") or {}
-                        if details.get("evidence"):
+                        if details.get("evidence") and not details.get("source_passages"):
                             details["source_passages"] = [
                                 ledger.get(ref, "Source passage unavailable")
                                 for ref in details["evidence"]

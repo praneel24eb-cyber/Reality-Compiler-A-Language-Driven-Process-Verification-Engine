@@ -2,14 +2,14 @@
 
 import logging
 import os
-from datetime import datetime
+from datetime import UTC, datetime
 from time import perf_counter
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
-from pydantic import Field
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from pydantic import Field, field_validator
 from sqlalchemy import select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -17,17 +17,28 @@ from sqlalchemy.orm.exc import StaleDataError
 
 from app.benchmark import CASES, BenchmarkRequest, run_benchmark
 from app.builder import DraftAnswer, NewDraft, draft_source, draft_view
-from app.canvas import ChatRequest, ChatResponse, respond
-from app.chatgpt_auth import ChatGPTConnection
+from app.canvas import ChatRequest, ChatResponse, is_greeting, respond
+from app.chatgpt_auth import PLAN_PERMISSION_ERROR, WORKSPACE_PERMISSION_ERROR, ChatGPTConnection
 from app.chatgpt_client import ChatGPTClient
-from app.database import SavedAnalysis, SavedDraft, SavedScenario, make_engine
+from app.database import (
+    SavedAnalysis,
+    SavedDocument,
+    SavedDraft,
+    SavedScenario,
+    make_engine,
+    order_document_workflows,
+)
 from app.documents import pdf_pages
 from app.engine import Analysis, Rule, Scenario, graph, simulate
 from app.llm import ExtractionError, HostedClient, LLMClient
 from app.models import Contract
+from app.multi_workflow import compile_workflows
 from app.pipeline import compile_sop
 from app.preprocessing import MAX_SOURCE
+from app.semantic_search import SemanticSearch
+from app.sop_retrieval import contextual_query, is_generic_visual_request, is_overview_question, requests_workflow
 from app.versions import RevisionRequest, revise
+from app.workspaces import lock_workspace_writes, workspace_routes
 
 LIMITATIONS = (
     "Local single-user tool: keep it on this device; it has no user accounts or tenant isolation. "
@@ -40,19 +51,26 @@ LIMITATIONS = (
 class AnalyzeRequest(Contract):
     source: str = Field(min_length=1, max_length=MAX_SOURCE)
     rules: list[Rule] = Field(default_factory=list)
+    company: str = Field(default="Unassigned", min_length=1, max_length=200)
 
 
 class AnalysisResponse(Contract):
     id: str
     created_at: datetime
+    company: str = "Unassigned"
     analysis: Analysis
+
+    @field_validator("created_at")
+    @classmethod
+    def utc_timestamp(cls, value: datetime) -> datetime:
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value
 
 
 class ModelSelection(Contract):
     slug: str
 
 
-def create_app(client: LLMClient | None = None, engine=None) -> FastAPI:
+def create_app(client: LLMClient | None = None, engine=None, search_service=None) -> FastAPI:
     """Construct the API with injectable provider and database for tests."""
     api = FastAPI(title="Reality Compiler", version="2.0.0")
     frontend_origins = {
@@ -68,6 +86,8 @@ def create_app(client: LLMClient | None = None, engine=None) -> FastAPI:
         allow_headers=["*"],
     )
     db = engine if engine is not None else make_engine()
+    api.include_router(workspace_routes(db))
+    semantic_search = search_service if search_service is not None else SemanticSearch(db)
     connection = ChatGPTConnection()
     local_chatgpt = client is None and os.getenv("LLM_PROVIDER", "chatgpt") == "chatgpt"
     trusted_proxies = {
@@ -77,7 +97,7 @@ def create_app(client: LLMClient | None = None, engine=None) -> FastAPI:
     llm = (
         client
         if client is not None
-        else (ChatGPTClient(connection) if local_chatgpt else HostedClient())
+        else ChatGPTClient(connection) if local_chatgpt else HostedClient()
     )
 
     @api.middleware("http")
@@ -86,7 +106,7 @@ def create_app(client: LLMClient | None = None, engine=None) -> FastAPI:
         if local_chatgpt:
             if request.url.hostname not in {"localhost", "127.0.0.1"}:
                 return JSONResponse(
-                    status_code=403, content={"detail": "ChatGPT mode is local-only"}
+                    status_code=403, content={"detail": "This provider mode is local-only"}
                 )
             origin = request.headers.get("origin")
             if origin and origin not in frontend_origins | {"http://127.0.0.1:8000", "http://localhost:8000"}:
@@ -96,12 +116,12 @@ def create_app(client: LLMClient | None = None, engine=None) -> FastAPI:
             trusted_frontend = peer in trusted_proxies and origin in frontend_origins
             if not direct_local and not trusted_frontend:
                 return JSONResponse(
-                    status_code=403, content={"detail": "ChatGPT mode is local-only"}
+                    status_code=403, content={"detail": "This provider mode is local-only"}
                 )
         body = bytearray()
         request_limit = (
-            11_000_000 if request.url.path == "/documents/pdf/text"
-            else 2_000_000 if request.url.path == "/analyses"
+            26_000_000 if request.url.path in {"/documents/pdf/text", "/documents/upload"}
+            else 8_000_000 if request.url.path == "/analyses"
             else 1_000_000
         )
         async for chunk in request.stream():
@@ -167,7 +187,8 @@ def create_app(client: LLMClient | None = None, engine=None) -> FastAPI:
             raise HTTPException(409, "Local ChatGPT mode is disabled")
         try:
             connection.finish(request.cookies.get("rc_oauth", ""), dict(request.query_params))
-            message = "ChatGPT connected. Return to Reality Compiler to continue."
+            message = "ChatGPT connected"
+            detail = "Return to Reality Compiler to continue."
             status = 200
         except ValueError as exc:
             reason = str(exc)
@@ -176,17 +197,15 @@ def create_app(client: LLMClient | None = None, engine=None) -> FastAPI:
                 "ChatGPT sign-in was not authorized. Try again when ready.",
                 "ChatGPT returned an invalid client registration",
                 "Could not validate ChatGPT sign-in. Check account eligibility and retry.",
+                PLAN_PERMISSION_ERROR,
+                WORKSPACE_PERMISSION_ERROR,
             }
             detail = reason if reason in allowed_reasons else "The sign-in response could not be validated."
-            message = (
-                f"Sign-in failed: {detail} Return to ChatGPT Connection, start a fresh attempt, "
-                "and approve the requested permissions."
-            )
+            message = "ChatGPT sign-in failed"
             status = 400
         response = HTMLResponse(
-            f"<h1>{message}</h1><p>If sign-in failed, start a fresh attempt from ChatGPT Connection. "
-            "The sign-in attempt can expire or be declined by the account workspace.</p>"
-            f"<a href='{os.getenv('FRONTEND_URL', 'http://127.0.0.1:5173/connection')}'>Return to ChatGPT Connection</a>",
+            f"<h1>{message}</h1><p>{detail}</p>"
+            f"<a href='{os.getenv('FRONTEND_URL', 'http://127.0.0.1:5173/connection')}'>Open Connection</a>",
             status_code=status,
         )
         response.delete_cookie("rc_oauth", path="/auth/callback")
@@ -225,7 +244,8 @@ def create_app(client: LLMClient | None = None, engine=None) -> FastAPI:
         if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/pdf":
             raise HTTPException(415, "Upload the PDF file as application/pdf")
         try:
-            pages = pdf_pages(await request.body())
+            content = await request.body()
+            pages = pdf_pages(content)
             requested_pages = request.query_params.getlist("page")
             if requested_pages:
                 try:
@@ -239,10 +259,161 @@ def create_app(client: LLMClient | None = None, engine=None) -> FastAPI:
             if not source.strip():
                 raise HTTPException(422, "The selected PDF pages contain no readable text")
             if len(source) > MAX_SOURCE:
-                raise HTTPException(413, "Extracted text exceeds 200,000 characters; use a shorter PDF")
+                raise HTTPException(413, f"Extracted text exceeds {MAX_SOURCE:,} characters")
             return {"source": source, "page_count": len(pages), "characters": len(source)}
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
+
+    def document_view(document):
+        stamp = document.created_at
+        extraction = document.extraction or {}
+        results = sorted(extraction.get("results", {}).values(), key=lambda result: result["order"])
+        review_items = []
+        with Session(db) as session:
+            published = []
+            for result in results:
+                row = session.get(SavedAnalysis, result['id'])
+                if row and row.snapshot.get('quality_status') == 'needs_review':
+                    review_items.append({**result, 'reasons': row.snapshot.get('quality_reasons', [])})
+                else:
+                    published.append(result)
+        results = published
+        progress = extraction.get("progress")
+        if document.status == 'completed' and review_items:
+            progress = {**(progress or {}), 'message': f'{len(results)} workflow candidates available; {len(review_items)} results need review'}
+        return {
+            "id": document.id, "filename": document.filename, "company": document.company,
+            "created_at": (stamp.replace(tzinfo=UTC) if stamp.tzinfo is None else stamp).isoformat(),
+            "status": document.status, "analysis_id": document.analysis_id, "error": document.error,
+            "workflows": results, "review_items": review_items, "progress": progress, "model": extraction.get("model"),
+        }
+
+    def analyze_document(document_id: str):
+        try:
+            with Session(db) as session, session.begin():
+                document = session.get(SavedDocument, document_id)
+                document.status = "analyzing"
+                source, company = document.extracted_text, document.company
+                previous = (document.extraction or {}).get("results", {})
+                plan = (document.extraction or {}).get("plan")
+                failures = (document.extraction or {}).get("progress", {}).get("failures", [])
+                retry_titles = [item["title"] for item in failures] if not plan else None
+                completed_plan = []
+                if retry_titles:
+                    for saved in previous.values():
+                        snapshot = session.get(SavedAnalysis, saved["id"]).snapshot
+                        completed_plan.append({"title": saved["title"], "start": snapshot["sentences"][0]["id"], "end": snapshot["sentences"][-1]["id"]})
+            extraction_client = ChatGPTClient(connection, reasoning_effort="low") if local_chatgpt else llm
+            if local_chatgpt:
+                model = connection.request_credentials()[1]
+            else:
+                model = os.getenv("LLM_MODEL", "configured provider")
+
+            def progress(value):
+                with Session(db) as session, session.begin():
+                    document = session.get(SavedDocument, document_id)
+                    metadata = {**(document.extraction or {}), "model": model}
+                    if "plan" in value:
+                        value = dict(value)
+                        metadata["plan"] = value.pop("plan")
+                    document.extraction = {**metadata, "progress": value}
+
+            def save(key, result):
+                result.document_id = document_id
+                with Session(db) as session, session.begin():
+                    document = session.get(SavedDocument, document_id)
+                    results = dict((document.extraction or {}).get("results", {}))
+                    if key in results:
+                        return
+                    row = SavedAnalysis(snapshot=result.model_dump(mode="json"), company=company)
+                    session.add(row)
+                    session.flush()
+                    results[key] = {"id": row.id, "title": result.title, "order": result.workflow_order,
+                                    "created_at": row.created_at.replace(tzinfo=UTC).isoformat()}
+                    document.extraction = {**(document.extraction or {}), "results": results}
+                    document.analysis_id = min(results.values(), key=lambda item: item["order"])["id"]
+
+            compile_workflows(source, extraction_client, progress, save, previous, plan, retry_titles, completed_plan)
+            with Session(db) as session, session.begin():
+                document = session.get(SavedDocument, document_id)
+                order_document_workflows(session, document)
+                document.status, document.error = "completed", None
+        except Exception as exc:  # noqa: BLE001 -- background jobs must record failure for the UI
+            message = str(exc) if isinstance(exc, (ExtractionError, ValueError)) else "Analysis failed. The SOP and completed workflows are saved; retry from the document library."
+            with Session(db) as session, session.begin():
+                document = session.get(SavedDocument, document_id)
+                order_document_workflows(session, document)
+                document.status, document.error = "failed", message[:1000]
+
+    @api.on_event("startup")
+    def recover_interrupted_uploads():
+        with Session(db) as session, session.begin():
+            for document in session.scalars(select(SavedDocument).where(SavedDocument.status.in_(["pending", "analyzing"]))):
+                document.status = "failed"
+                document.error = "Analysis was interrupted by a server restart. Your SOP is saved; retry analysis."
+
+    @api.post("/documents/upload", status_code=202)
+    async def upload_document(request: Request, background_tasks: BackgroundTasks):
+        company = " ".join(request.query_params.get("company", "").split())
+        filename = request.query_params.get("filename", "uploaded-sop.pdf")
+        if not company or len(company) > 200 or len(filename) > 255:
+            raise HTTPException(422, "Enter a company name (up to 200 characters) and a filename up to 255 characters")
+        content = await request.body()
+        if len(content) > 25_000_000:
+            raise HTTPException(413, "File exceeds 25 MB")
+        content_type = request.headers.get("content-type", "").split(";")[0]
+        try:
+            if content_type == "application/pdf":
+                source = "\n\n".join(pdf_pages(content))
+            elif content_type == "text/plain":
+                source = content.decode("utf-8-sig")
+            else:
+                raise HTTPException(415, "Upload a PDF or UTF-8 text file")
+            if not source.strip() or len(source) > MAX_SOURCE or "\x00" in source:
+                raise ValueError(f"SOP must contain 1–{MAX_SOURCE:,} readable characters")
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        with Session(db) as session, session.begin():
+            lock_workspace_writes(session)
+            existing = session.scalars(select(SavedDocument.company).distinct()).all()
+            company = next((name for name in existing if name.casefold() == company.casefold()), company)
+            document = SavedDocument(filename=filename, company=company, content=content,
+                                     content_type=content_type, extracted_text=source)
+            session.add(document)
+            session.flush()
+            result = document_view(document)
+        background_tasks.add_task(analyze_document, result["id"])
+        return result
+
+    @api.get("/documents")
+    def list_documents():
+        with Session(db) as session:
+            return [document_view(document) for document in session.scalars(
+                select(SavedDocument).order_by(SavedDocument.created_at.desc(), SavedDocument.id))]
+
+    @api.get("/documents/{document_id}/download")
+    def download_document(document_id: str):
+        from urllib.parse import quote
+        with Session(db) as session:
+            document = session.get(SavedDocument, document_id)
+            if document is None:
+                raise HTTPException(404, "SOP not found")
+            return Response(document.content, media_type=document.content_type,
+                            headers={"Content-Disposition": "attachment; filename*=UTF-8''" + quote(document.filename, safe="")})
+
+    @api.post("/documents/{document_id}/retry", status_code=202)
+    def retry_document(document_id: str, background_tasks: BackgroundTasks):
+        with Session(db) as session, session.begin():
+            lock_workspace_writes(session)
+            document = session.get(SavedDocument, document_id)
+            if document is None:
+                raise HTTPException(404, "SOP not found")
+            if document.status in {"pending", "analyzing"}:
+                raise HTTPException(409, "Extraction is already running")
+            document.status, document.error = "pending", None
+            result = document_view(document)
+        background_tasks.add_task(analyze_document, document_id)
+        return result
 
     @api.get("/evaluation/cases")
     def evaluation_cases():
@@ -302,6 +473,7 @@ def create_app(client: LLMClient | None = None, engine=None) -> FastAPI:
             raise HTTPException(422, str(exc)) from None
         result.origin = "guided"
         with Session(db) as session, session.begin():
+            lock_workspace_writes(session)
             draft = get_draft(session, draft_id)
             if draft.version != version:
                 raise HTTPException(409, "Draft changed while generating. Refresh and retry.")
@@ -310,18 +482,70 @@ def create_app(client: LLMClient | None = None, engine=None) -> FastAPI:
             session.flush()
             draft.snapshot = {**snapshot, "analysis_id": row.id}
             session.flush()
-            return AnalysisResponse(id=row.id, created_at=row.created_at, analysis=result)
+            return AnalysisResponse(id=row.id, created_at=row.created_at, company=row.company, analysis=result)
 
     @api.post("/canvas/chat", response_model=ChatResponse)
     def canvas_chat(request: ChatRequest):
+        if is_greeting(request.message):
+            return ChatResponse(
+                answer="Hi! Ask me what your SOP says, what would happen in a scenario, or for a workflow diagram.",
+                visuals=[],
+            )
         analysis = None
+        company = request.company
+        document_id = None
         if request.analysis_id:
             with Session(db) as session:
-                analysis = Analysis.model_validate(get_saved(session, request.analysis_id).snapshot)
+                selected = get_saved(session, request.analysis_id)
+                if company and company != selected.company:
+                    raise HTTPException(422, 'Selected workflow does not belong to this company')
+                company = selected.company
+                analysis = Analysis.model_validate(selected.snapshot)
+                document_id = analysis.document_id
+                if analysis.quality_status == 'needs_review':
+                    return ChatResponse(answer='This extracted result needs source review. Choose an accepted workflow or search the company SOPs.', visuals=[])
+        sources = []
+        saved_workflow = analysis is not None and request.message.strip().lower().rstrip(".!?") in {
+            "show the saved workflow", "show saved workflow", "show the original workflow",
+        }
+        if company and not saved_workflow:
+            analysis_scope = request.analysis_id if not document_id else None
+            previous_questions = [m.content for m in request.history if m.role == "user" and not is_greeting(m.content)]
+            query = contextual_query(request.message, previous_questions)
+            overview = getattr(semantic_search, "overview", None)
+            if overview and (is_overview_question(query) or is_generic_visual_request(query)):
+                sources = overview(company, document_id, analysis_scope)
+            else:
+                sources = search_sources(query, company, document_id, analysis_id=analysis_scope, limit=8)
+                nearby = getattr(semantic_search, "nearby_sources", None)
+                if nearby and requests_workflow(request.message):
+                    sources += nearby(company, sources)
+            if not sources:
+                return ChatResponse(answer='I could not find sufficiently relevant passages in the selected company SOPs. Please specify the procedure or provide more context.', visuals=[])
+            for index, source in enumerate(sources, 1):
+                source['citation'] = 'R' + str(index)
+            if analysis is None:
+                workflow_hit = next((hit for hit in sources if hit.get('kind') == 'workflow' and hit.get('analysis_id')), None)
+                if workflow_hit:
+                    with Session(db) as session:
+                        analysis = Analysis.model_validate(get_saved(session, workflow_hit['analysis_id']).snapshot)
         try:
-            return respond(request, llm, analysis)
+            return respond(request, llm, analysis, sources, saved_workflow=saved_workflow)
         except ValueError:
             raise HTTPException(502, "Provider returned an invalid canvas response") from None
+
+    def search_sources(query, company, document_id=None, workflow_only=False, **options):
+        try:
+            return semantic_search.search(query, company, document_id, workflow_only=workflow_only, **options)
+        except (ImportError, OSError, RuntimeError, ValueError):
+            raise HTTPException(503, 'Semantic search is unavailable. Check the local embedding model installation and retry.') from None
+
+    @api.get('/search')
+    def search(query: str, company: str, workflow_only: bool = False):
+        if not query.strip() or len(query) > 6000 or not company.strip() or len(company) > 200:
+            raise HTTPException(422, 'Provide a query and company name')
+        return {'results': search_sources(query.strip(), company, workflow_only=workflow_only),
+                'method': 'hybrid_keyword_vector_rerank'}
 
     @api.post("/analyses", response_model=AnalysisResponse, status_code=201)
     def analyze(request: AnalyzeRequest):
@@ -330,10 +554,11 @@ def create_app(client: LLMClient | None = None, engine=None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         with Session(db) as session, session.begin():
-            row = SavedAnalysis(snapshot=result.model_dump(mode="json"))
+            lock_workspace_writes(session)
+            row = SavedAnalysis(snapshot=result.model_dump(mode="json"), company=request.company.strip() or "Unassigned")
             session.add(row)
             session.flush()
-            return AnalysisResponse(id=row.id, created_at=row.created_at, analysis=result)
+            return AnalysisResponse(id=row.id, created_at=row.created_at, company=row.company, analysis=result)
 
     @api.get("/analyses", response_model=list[AnalysisResponse])
     def listing():
@@ -342,6 +567,7 @@ def create_app(client: LLMClient | None = None, engine=None) -> FastAPI:
                 AnalysisResponse(
                     id=row.id,
                     created_at=row.created_at,
+                    company=row.company,
                     analysis=Analysis.model_validate(row.snapshot),
                 )
                 for row in session.scalars(
@@ -356,7 +582,7 @@ def create_app(client: LLMClient | None = None, engine=None) -> FastAPI:
         with Session(db) as session:
             row = get_saved(session, analysis_id)
             return AnalysisResponse(
-                id=row.id, created_at=row.created_at, analysis=Analysis.model_validate(row.snapshot)
+                id=row.id, created_at=row.created_at, company=row.company, analysis=Analysis.model_validate(row.snapshot)
             )
 
     @api.get("/analyses/{analysis_id}/findings")
@@ -366,15 +592,17 @@ def create_app(client: LLMClient | None = None, engine=None) -> FastAPI:
     @api.post("/analyses/{analysis_id}/versions", response_model=AnalysisResponse, status_code=201)
     def create_version(analysis_id: str, request: RevisionRequest):
         with Session(db) as session, session.begin():
-            original = Analysis.model_validate(get_saved(session, analysis_id).snapshot)
+            lock_workspace_writes(session)
+            parent = get_saved(session, analysis_id)
+            original = Analysis.model_validate(parent.snapshot)
             try:
                 result = revise(original, analysis_id, request)
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from None
-            row = SavedAnalysis(snapshot=result.model_dump(mode="json"))
+            row = SavedAnalysis(snapshot=result.model_dump(mode="json"), company=parent.company)
             session.add(row)
             session.flush()
-            return AnalysisResponse(id=row.id, created_at=row.created_at, analysis=result)
+            return AnalysisResponse(id=row.id, created_at=row.created_at, company=row.company, analysis=result)
 
     @api.get("/analyses/{analysis_id}/versions", response_model=list[AnalysisResponse])
     def version_history(analysis_id: str):
@@ -384,13 +612,14 @@ def create_app(client: LLMClient | None = None, engine=None) -> FastAPI:
             while current and len(history) < 100:
                 row = get_saved(session, current)
                 analysis = Analysis.model_validate(row.snapshot)
-                history.append(AnalysisResponse(id=row.id, created_at=row.created_at, analysis=analysis))
+                history.append(AnalysisResponse(id=row.id, created_at=row.created_at, company=row.company, analysis=analysis))
                 current = analysis.parent_analysis_id
         return history
 
     @api.post("/analyses/{analysis_id}/scenarios", status_code=201)
     def scenario(analysis_id: str, request: Scenario):
         with Session(db) as session, session.begin():
+            lock_workspace_writes(session)
             original = Analysis.model_validate(get_saved(session, analysis_id).snapshot)
             try:
                 result = simulate(original, request)

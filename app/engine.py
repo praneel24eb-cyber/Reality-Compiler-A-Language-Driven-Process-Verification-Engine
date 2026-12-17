@@ -27,6 +27,11 @@ class Scenario(Contract):
 
 class Analysis(Contract):
     source: str
+    document_id: str | None = None
+    title: str | None = None
+    workflow_order: int | None = None
+    quality_status: Literal['unreviewed', 'accepted', 'needs_review'] = 'unreviewed'
+    quality_reasons: list[str] = Field(default_factory=list)
     sentences: list[Sentence]
     process: ProcessModel
     findings: list[Finding]

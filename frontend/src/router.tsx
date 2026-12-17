@@ -3,10 +3,11 @@ import { lazy, Suspense } from 'react';
 import Layout from './components/Layout';
 
 const Loading = () => (
-  <div className="space-y-4 p-8 animate-fade-in">
-    <div className="rc-skeleton h-8 w-64" />
-    <div className="rc-skeleton h-4 w-96" />
-    <div className="grid grid-cols-3 gap-4 mt-6">
+  <div className="space-y-4 py-8 animate-fade-in" role="status">
+    <span className="sr-only">Loading page</span>
+    <div className="rc-skeleton h-8 w-64 max-w-full" />
+    <div className="rc-skeleton h-4 w-96 max-w-full" />
+    <div className="grid sm:grid-cols-3 gap-4 mt-6">
       <div className="rc-skeleton h-32" /><div className="rc-skeleton h-32" /><div className="rc-skeleton h-32" />
     </div>
   </div>
@@ -17,6 +18,8 @@ const wrap = (C: React.LazyExoticComponent<() => JSX.Element>) => (
 );
 
 const Canvas = lazy(() => import('./pages/Canvas'));
+const Companies = lazy(() => import('./pages/Companies'));
+const Workspace = lazy(() => import('./pages/Workspace'));
 const Builder = lazy(() => import('./pages/Builder'));
 const Connection = lazy(() => import('./pages/Connection'));
 const Dashboard = lazy(() => import('./pages/Dashboard'));
@@ -33,7 +36,9 @@ export const router = createBrowserRouter([
     path: '/',
     element: <Layout />,
     children: [
-      { index: true, element: wrap(Canvas) },
+      { index: true, element: wrap(Companies) },
+      { path: 'workspace', element: wrap(Workspace) },
+      { path: 'canvas', element: wrap(Canvas) },
       { path: 'builder', element: wrap(Builder) },
       { path: 'connection', element: wrap(Connection) },
       { path: 'dashboard', element: wrap(Dashboard) },

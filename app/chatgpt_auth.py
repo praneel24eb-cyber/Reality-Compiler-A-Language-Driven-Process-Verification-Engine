@@ -22,6 +22,18 @@ TOKEN_URL = ISSUER + "/api/accounts/oauth/token"
 RESOURCE = "https://api.openai.com/v1"
 CALLBACK = "http://127.0.0.1:8000/auth/callback"
 SCOPES = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+PLAN_PERMISSION_ERROR = (
+    "ChatGPT plan usage was not granted. SOP analysis and Canvas need this permission. "
+    "Choose an eligible ChatGPT plan and approve plan usage when prompted."
+)
+WORKSPACE_PERMISSION_ERROR = (
+    "This account cannot use the saved ChatGPT workspace registration. "
+    "Choose Connect another account or workspace on the Connection page to start a new registration."
+)
+
+
+class ChatGPTPlanPermissionError(ValueError):
+    """The identity sign-in completed without permission to use ChatGPT plan inference."""
 
 
 class ChatGPTConnection:
@@ -69,24 +81,20 @@ class ChatGPTConnection:
         temporary.replace(self.registration)
 
     def start(self, registration_id: str | None = None) -> tuple[str, str]:
-        """Return the authorization URL and browser-bound opaque transaction cookie."""
+        """Start a new registration unless the user selected a saved registration."""
         with self.lock:
             stored = self._registration()
-            profiles = stored.get("profiles", [])
-            if stored.get("client_id"):
-                profiles = [
-                    {k: stored[k] for k in ("client_id", "subject", "email", "model") if k in stored},
-                    *profiles,
-                ]
-            if registration_id == "new":
-                record = {"host": stored["host"]}
-            elif registration_id:
+            record = {"host": stored["host"]}
+            if registration_id and registration_id != "new":
+                profiles = list(stored.get("profiles", []))
+                if stored.get("client_id"):
+                    profiles.insert(0, {
+                        k: stored[k] for k in ("client_id", "subject", "email", "model") if k in stored
+                    })
                 profile = next((p for p in profiles if p.get("client_id") == registration_id), None)
                 if profile is None:
                     raise ValueError("Saved ChatGPT registration not found")
-                record = {"host": stored["host"], **profile}
-            else:
-                record = stored
+                record.update(profile)
             state, nonce, verifier, cookie = [secrets.token_urlsafe(32) for _ in range(4)]
             self.pending = {k: v for k, v in self.pending.items() if v["expires"] > time.time()}
             if len(self.pending) >= 10:
@@ -118,6 +126,8 @@ class ChatGPTConnection:
             }
             if client_id == "dynamic_agent_client":
                 params["agent_name_hint"] = "Reality Compiler"
+            elif record.get("email"):
+                params["login_hint"] = record["email"]
             return ISSUER + "/api/accounts/authorize?" + urlencode(params), cookie
 
     def finish(self, cookie: str, params: dict[str, str]) -> None:
@@ -130,6 +140,8 @@ class ChatGPTConnection:
             or not secrets.compare_digest(pending["state"], params.get("state", ""))
         ):
             raise ValueError("Sign-in attempt expired or could not be verified. Try again.")
+        if "3p_login_workspace_scope_denied" in (params.get("error"), params.get("error_code")):
+            raise ValueError(WORKSPACE_PERMISSION_ERROR)
         if params.get("error") or not params.get("code"):
             raise ValueError("ChatGPT sign-in was not authorized. Try again when ready.")
         issued = params.get("client_id", pending["client_id"])
@@ -175,7 +187,7 @@ class ChatGPTConnection:
             if not {"resource.invoke", "chatgpt.tokens.use.direct"} <= set(
                 tokens.get("scope", "").split()
             ):
-                raise ValueError("ChatGPT plan permission was not granted")
+                raise ChatGPTPlanPermissionError(PLAN_PERMISSION_ERROR)
             if not tokens.get("access_token") or tokens.get("token_type", "").lower() != "bearer":
                 raise ValueError("Missing access token")
             credentials = {
@@ -214,6 +226,8 @@ class ChatGPTConnection:
                         self._persist()
                 except OSError:
                     self.storage_error = "Signed in, but encrypted session storage is unavailable."
+        except ChatGPTPlanPermissionError:
+            raise
         except (httpx.HTTPError, jwt.PyJWTError, KeyError, TypeError, ValueError):
             raise ValueError(
                 "Could not validate ChatGPT sign-in. Check account eligibility and retry."

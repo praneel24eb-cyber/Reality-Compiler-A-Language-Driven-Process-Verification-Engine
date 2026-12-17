@@ -33,6 +33,12 @@ def provider_error(status: int | None, error: object) -> ExtractionError:
             "ChatGPT usage or rate limit reached. Check your plan usage in ChatGPT settings "
             "and retry when allowance is available.", code="usage_limit", status_code=429,
         )
+    if code == "subscription_sharing_user_not_eligible":
+        return ExtractionError(
+            "This ChatGPT account or selected workspace is not eligible for plan-powered requests. "
+            "Connect an account and workspace that can grant ChatGPT plan usage.",
+            code="account_not_eligible", status_code=403,
+        )
     if status == 401:
         return ExtractionError(
             "ChatGPT authorization expired. Reconnect in ChatGPT Connection.",
@@ -50,8 +56,9 @@ def provider_error(status: int | None, error: object) -> ExtractionError:
 
 
 class ChatGPTClient:
-    def __init__(self, connection: ChatGPTConnection):
+    def __init__(self, connection: ChatGPTConnection, *, reasoning_effort: str | None = None):
         self.connection = connection
+        self.reasoning_effort = reasoning_effort
 
     def extract(self, ledger: list[Sentence]) -> ProcessModel:
         """Extract through the same validated JSON contract as hosted providers."""
@@ -71,6 +78,8 @@ class ChatGPTClient:
             + "\nReturn only a JSON object, with no markdown.",
             "input": [{"role": "user", "content": json.dumps(data)}],
         }
+        if self.reasoning_effort:
+            payload["reasoning"] = {"effort": self.reasoning_effort}
         output = ""
         completed = False
         try:
@@ -116,6 +125,7 @@ class ChatGPTClient:
                         raise provider_error(None, error)
                     elif kind == "response.completed":
                         completed = event.get("response", {}).get("status") == "completed"
+                        break
             if not completed:
                 raise ExtractionError("ChatGPT stream ended before completion")
             return schema.model_validate_json(output)

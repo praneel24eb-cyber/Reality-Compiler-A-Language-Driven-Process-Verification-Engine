@@ -16,4 +16,6 @@ testing/objectives/*.json
 test-results/
 playwright-report/
 .coverage
-frontend/node_modules/`nfrontend/dist/
+frontend/node_modules/
+frontend/dist/
+frontend/*.tsbuildinfo

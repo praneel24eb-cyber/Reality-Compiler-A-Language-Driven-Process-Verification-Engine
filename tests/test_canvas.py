@@ -61,4 +61,24 @@ def test_chat_error_is_not_fake_success():
             raise ExtractionError("Provider unavailable")
 
     client = TestClient(create_app(client=Broken()))
-    assert client.post("/canvas/chat", json={"message": "hello"}).status_code == 502
+    assert client.post("/canvas/chat", json={"message": "Explain process mapping"}).status_code == 502
+
+
+def test_company_greeting_skips_retrieval_and_provider():
+    class Search:
+        def search(self, query, company, *args, **kwargs):
+            assert query == "Hi! What happens to damaged goods?"
+            assert company == "HBL"
+            return []
+
+    class MustNotCall:
+        def structured(self, *args):
+            raise AssertionError("No provider needed for a greeting or a query without evidence")
+
+    client = TestClient(create_app(client=MustNotCall(), search_service=Search()))
+    greeting = client.post("/canvas/chat", json={"company": "HBL", "message": "Hi there! 👋"})
+    assert greeting.status_code == 200
+    assert greeting.json()["answer"].startswith("Hi!")
+    assert greeting.json()["sources"] == []
+    question = client.post("/canvas/chat", json={"company": "HBL", "message": "Hi! What happens to damaged goods?"})
+    assert "could not find" in question.json()["answer"]

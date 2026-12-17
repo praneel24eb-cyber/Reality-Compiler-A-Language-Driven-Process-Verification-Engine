@@ -1,98 +1,99 @@
-import { useState, useRef } from 'react';
-import { motion } from 'framer-motion';
-import { Upload, FileText, Beaker, Loader2, Check, AlertTriangle } from 'lucide-react';
-import { createAnalysis, extractPdfText } from '@/lib/api';
+import { useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { FileText, Upload } from 'lucide-react';
+import { getDocuments, uploadDocument, retryDocument, type SavedDocument } from '@/lib/api';
+import { savedTime } from '@/lib/dates';
+import { companyName, useCompany, workspaceUrl } from '@/lib/workspace';
 
 export default function Studio() {
+  const workspaceCompany = useCompany();
+  const [enteredCompany, setCompany] = useState('');
+  const company = workspaceCompany || enteredCompany;
   const [source, setSource] = useState('');
-  const [loading, setLoading] = useState(false);
-  const [result, setResult] = useState<{ type: 'success' | 'warning'; message: string } | null>(null);
-  const [dragOver, setDragOver] = useState(false);
+  const [documents, setDocuments] = useState<SavedDocument[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [pendingFile, setPendingFile] = useState<File | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
-
-  const handleFile = async (file: File) => {
-    if (file.size > 10_000_000) { setResult({ type: 'warning', message: 'File exceeds 10 MB.' }); return; }
-    if (file.name.toLowerCase().endsWith('.txt')) {
-      const text = await file.text();
-      if (text.length > 200000) { setResult({ type: 'warning', message: 'Text exceeds 200,000 character limit.' }); return; }
-      setSource(text);
-    } else if (file.name.toLowerCase().endsWith('.pdf')) {
-      try {
-        const extracted = await extractPdfText(file);
-        setSource(extracted.source);
-        setResult({ type: 'success', message: `Text extracted from ${extracted.page_count} PDF pages. Review it below, then select Analyze and save.` });
-      } catch (e: any) {
-        setResult({ type: 'warning', message: e?.response?.data?.detail || e?.message || 'Could not read this PDF.' });
-      }
-    } else {
-      setResult({ type: 'warning', message: 'Choose a PDF or UTF-8 text file.' });
-    }
-  };
-
-  const analyze = async () => {
-    setLoading(true); setResult(null);
+  const busy = useRef(false);
+  useEffect(() => {
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = async () => {
+      try { const items = await getDocuments(); if (active) setDocuments(items.filter(item => !workspaceCompany || companyName(item.company) === workspaceCompany)); }
+      catch { if (active) setError('Could not load saved SOPs. Check the backend connection.'); }
+      finally { if (active) { setLoading(false); timer = setTimeout(refresh, 3000); } }
+    };
+    refresh();
+    return () => { active = false; clearTimeout(timer); };
+  }, [workspaceCompany]);
+  const upload = async (file: File) => {
+    if (busy.current) return;
+    if (!/\.(pdf|txt)$/i.test(file.name)) { setError('Choose a PDF or UTF-8 text file.'); return; }
+    if (file.size > 25_000_000) { setError('File exceeds 25 MB.'); return; }
+    setPendingFile(file);
+    setError('');
+    if (!company.trim()) return;
+    busy.current = true; setUploading(true); setError('');
     try {
-      const saved = await createAnalysis(source);
-      const p = saved.analysis.process;
-      if (!p.transitions.length) setResult({ type: 'warning', message: 'Saved for review, but no transitions extracted. Cover pages may not describe a procedure.' });
-      else setResult({ type: 'success', message: `Saved ${p.states.length} steps and ${p.transitions.length} transitions. Open Workflow Explorer to explore.` });
-    } catch (e: any) {
-      setResult({ type: 'warning', message: e?.response?.data?.detail || e?.message || 'Analysis failed' });
-    } finally { setLoading(false); }
+      const document = await uploadDocument(file, company.trim());
+      setDocuments(items => [document, ...items.filter(item => item.id !== document.id)]);
+      setPendingFile(null);
+    } catch (e: any) { setError(e?.response?.data?.detail || e.message || 'Upload failed.'); }
+    finally { busy.current = false; setUploading(false); if (fileRef.current) fileRef.current.value = ''; }
   };
-
-  const pct = Math.min(100, (source.length / 200000) * 100);
-
-  return (
-    <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} className="space-y-6 max-w-3xl">
-      <h1 className="text-3xl font-bold tracking-tight flex items-center gap-3">
-        <Upload className="text-primary-500" /> SOP Input Studio
-      </h1>
-
-      {/* Drop zone */}
-      <div
-        onDragOver={e => { e.preventDefault(); setDragOver(true); }}
-        onDragLeave={() => setDragOver(false)}
-        onDrop={e => { e.preventDefault(); setDragOver(false); if (e.dataTransfer.files[0]) handleFile(e.dataTransfer.files[0]); }}
-        onClick={() => fileRef.current?.click()}
-        className={`rc-card border-2 border-dashed p-10 text-center cursor-pointer transition-all duration-200 ${dragOver ? 'border-primary-400 bg-primary-50' : 'border-surface-300 hover:border-primary-300 hover:bg-surface-50'}`}
-      >
-        <FileText size={36} className="mx-auto text-primary-400 mb-3" />
-        <p className="text-sm font-medium text-ink">Drop a PDF or UTF-8 text file here</p>
-        <p className="text-xs text-muted mt-1">or click to browse</p>
-        <input ref={fileRef} type="file" accept=".pdf,.txt" hidden onChange={e => { if (e.target.files?.[0]) handleFile(e.target.files[0]); }} />
+  const retry = async (id: string) => {
+    try { const document = await retryDocument(id); setDocuments(items => items.map(item => item.id === id ? document : item)); }
+    catch (e: any) { setError(e?.response?.data?.detail || 'Could not retry analysis.'); }
+  };
+  return <div className="space-y-6">
+    <header className="rc-card p-5 sm:p-7"><p className="workspace-kicker">Procedures</p><h1 className="text-3xl font-bold mt-2">SOP Studio</h1>
+    <p className="text-sm text-muted mt-2">Upload a document or paste a procedure to save the source and extract workflows.</p></header>
+    {!workspaceCompany && <label className="block space-y-2"><span className="text-sm font-semibold">Company</span>
+      <input className="rc-input" list="sop-companies" value={company} maxLength={200} onChange={e => setCompany(e.target.value)} placeholder="Enter or select a company" disabled={uploading} />
+      <datalist id="sop-companies">{[...new Set(documents.map(item => item.company))].sort().map(name => <option key={name} value={name} />)}</datalist>
+    </label>}
+    <div className="studio-grid">
+    <section className="rc-card p-5 space-y-3" aria-labelledby="source-draft">
+      <div className="studio-toolbar"><h2 id="source-draft" className="flex items-center gap-2 font-semibold"><FileText size={17} /> Procedure text</h2><span className="text-xs text-muted">{source.length.toLocaleString()} / 1,000,000 characters</span></div>
+      <textarea className="rc-input min-h-56 resize-y leading-relaxed" aria-label="Procedure text" placeholder="Paste your standard operating procedure here…" value={source} maxLength={1000000} onChange={e => setSource(e.target.value)} />
+      <button className="rc-btn-primary" disabled={uploading || !company.trim() || !source.trim()} onClick={() => upload(new File([source], 'Pasted SOP.txt', { type: 'text/plain' }))}>{uploading ? 'Saving…' : 'Save and analyze SOP'}</button>
+    </section>
+    <div className="rc-card border-2 border-dashed studio-drop" onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); if (e.dataTransfer.files[0]) upload(e.dataTransfer.files[0]); }}>
+      <Upload className="text-primary-300" size={24} /><h2 className="font-semibold">Upload source document</h2>
+      <button className="rc-btn-primary" disabled={uploading} onClick={() => fileRef.current?.click()}>{uploading ? 'Saving upload…' : pendingFile ? 'Choose another SOP file' : 'Choose SOP file'}</button>
+      {!company.trim() && !pendingFile && <p className="text-sm text-muted mt-3">You can choose a file now. Enter its company above before starting extraction.</p>}
+      {pendingFile && !uploading && <div className="mt-4 space-y-3" aria-live="polite">
+        <p className="text-sm font-semibold break-words">Selected: {pendingFile.name}</p>
+        {!company.trim() && <p className="text-sm text-amber-700">File selected. Enter the company name above, then click Upload and extract.</p>}
+        <button className="rc-btn-primary" disabled={!company.trim()} onClick={() => upload(pendingFile)}>Upload and extract</button>
+        <button className="rc-btn-ghost ml-2" onClick={() => { setPendingFile(null); setError(''); }}>Cancel selection</button>
+      </div>}
+      <p className="text-xs text-muted mt-3">PDF or UTF-8 text · up to 25 MB · 1,000,000 characters · up to 100 PDF pages</p>
+      <p className="text-xs text-muted mt-1">Text PDFs of 29–30 pages are supported. Scanned PDFs require OCR before upload.</p>
+      <input ref={fileRef} type="file" accept=".pdf,.txt" hidden onChange={e => { const file = e.target.files?.[0]; e.target.value = ''; if (file) upload(file); }} />
+    </div></div>
+    {error && <p role="alert" className="rc-card p-4 text-red-700">{error}</p>}
+    <h2 className="text-xl font-semibold">Saved SOPs</h2>
+    {loading ? <p className="text-sm text-muted" role="status">Loading saved SOPs…</p> : !documents.length && <p className="text-sm text-muted">Uploaded SOPs will appear here.</p>}
+    {documents.map(document => <article key={document.id} className="rc-card p-4 space-y-2">
+      <h3 className="font-semibold break-words">{document.filename}</h3>
+      <p className="text-sm text-muted">{document.company} · Uploaded {savedTime(document.created_at)}</p>
+      <p className="text-sm" role="status">{document.status === 'pending' || document.status === 'analyzing' ? (document.progress?.message || 'Finding workflows… You can leave this page; processing continues.') : document.status === 'completed' ? document.progress?.message || 'Workflow saved' : document.error}</p>
+      {document.model && <p className="text-xs text-muted">Model: {document.model}{document.progress?.duration_seconds != null ? ` · Last extraction run: ${document.progress.duration_seconds}s` : ''}</p>}
+      {!!document.progress?.excluded?.length && <details className="text-sm"><summary className="cursor-pointer">Source sections needing review ({document.progress.excluded.length})</summary>{document.progress.excluded.map(item => <p key={item.title} className="mt-2">{item.title}: {item.reason}</p>)}</details>}
+      {!!document.workflows?.length && <div className="flex flex-col gap-2">{document.workflows.map(workflow => <div key={workflow.id} className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
+        <Link className="text-primary-700 underline" to={workspaceUrl('/explorer', companyName(document.company), workflow.id)}>{workflow.order}. {workflow.title}</Link>
+        <Link className="text-muted underline" to={workspaceUrl('/inspector', companyName(document.company), workflow.id)}>Source passages</Link>
+      </div>)}</div>}
+      {!!document.review_items?.length && <details className="text-sm"><summary className="cursor-pointer">Extracted items needing review ({document.review_items.length})</summary>{document.review_items.map(item => <p key={item.id} className="mt-2"><Link className="underline" to={workspaceUrl('/explorer', companyName(document.company), item.id)}>{item.title}</Link>: {item.reasons.join(' ')}</p>)}</details>}
+      <div className="flex gap-3 flex-wrap">
+        <a className="rc-btn-ghost text-xs" href={'/api/documents/' + document.id + '/download'}>Download original SOP</a>
+        {document.analysis_id && !document.workflows?.length && <Link className="rc-btn-primary text-xs" to={workspaceUrl('/explorer', companyName(document.company), document.analysis_id)}>Open workflow</Link>}
+        {document.status === 'failed' && <button className="rc-btn-ghost text-xs" onClick={() => retry(document.id)}>Retry extraction</button>}
+        {document.status === 'completed' && !document.workflows?.length && <button className="rc-btn-primary text-xs" onClick={() => retry(document.id)}>Extract all workflows</button>}
       </div>
-
-      {/* Synthetic sample */}
-      <button className="rc-btn-ghost text-xs" onClick={() => setSource('The clerk receives a request. The manager reviews it. The clerk archives it.')}>
-        <Beaker size={14} /> Use synthetic sample
-      </button>
-
-      {/* Editor */}
-      <div className="space-y-2">
-        <textarea value={source} onChange={e => setSource(e.target.value)} maxLength={200000} placeholder="Paste or type your SOP here…"
-          className="rc-input min-h-[200px] resize-y font-mono text-xs" />
-        <div className="flex items-center justify-between">
-          <span className="text-xs text-muted">{source.length.toLocaleString()} / 200,000 characters</span>
-          <div className="w-48 h-1.5 bg-surface-200 rounded-full overflow-hidden">
-            <div className={`h-full rounded-full transition-all duration-300 ${pct > 90 ? 'bg-red-400' : pct > 70 ? 'bg-amber-400' : 'bg-primary-400'}`} style={{ width: `${pct}%` }} />
-          </div>
-        </div>
-      </div>
-
-      {/* Actions */}
-      <button onClick={analyze} disabled={!source.trim() || loading} className="rc-btn-primary">
-        {loading ? <><Loader2 size={16} className="animate-spin" /> Analyzing…</> : 'Analyze and save'}
-      </button>
-
-      {/* Result */}
-      {result && (
-        <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }}
-          className={`rc-card p-4 flex items-start gap-3 ${result.type === 'success' ? 'border-green-200 bg-green-50/50' : 'border-amber-200 bg-amber-50/50'}`}>
-          {result.type === 'success' ? <Check size={18} className="text-green-600 mt-0.5" /> : <AlertTriangle size={18} className="text-amber-500 mt-0.5" />}
-          <p className="text-sm">{result.message}</p>
-        </motion.div>
-      )}
-    </motion.div>
-  );
+    </article>)}
+  </div>;
 }

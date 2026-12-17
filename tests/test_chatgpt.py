@@ -34,18 +34,28 @@ def test_start_and_replay_protection(tmp_path):
     )
 
 
-def test_different_workspace_preserves_existing_registration(tmp_path):
+@pytest.mark.parametrize("registration_id", [None, "new"])
+def test_different_workspace_preserves_existing_registration(tmp_path, registration_id):
     auth = ChatGPTConnection(tmp_path / "registration.json")
-    auth._save({"host": "urn:uuid:host", "client_id": "oaiapp_original", "subject": "original"})
-    url, cookie = auth.start("new")
+    auth._save({
+        "host": "urn:uuid:host", "client_id": "oaiapp_original", "subject": "original",
+        "email": "original@example.test",
+    })
+    url, cookie = auth.start(registration_id)
     query = parse_qs(urlparse(url).query)
     assert query["client_id"] == ["dynamic_agent_client"]
     assert query["ext_agent_host_id"] == ["urn:uuid:host"]
-    with pytest.raises(ValueError):
-        auth.finish(cookie, {"state": auth.pending[cookie]["state"], "error": "access_denied"})
+    assert "login_hint" not in query
+    with pytest.raises(ValueError, match="Connect another account or workspace"):
+        auth.finish(cookie, {
+            "state": auth.pending[cookie]["state"], "error": "access_denied",
+            "error_code": "3p_login_workspace_scope_denied",
+        })
     assert auth._registration()["client_id"] == "oaiapp_original"
     url, _ = auth.start("oaiapp_original")
-    assert parse_qs(urlparse(url).query)["client_id"] == ["oaiapp_original"]
+    query = parse_qs(urlparse(url).query)
+    assert query["client_id"] == ["oaiapp_original"]
+    assert query["login_hint"] == ["original@example.test"]
     with pytest.raises(ValueError):
         auth.start("oaiapp_unknown")
 
@@ -198,13 +208,14 @@ def test_actionable_provider_errors(status, code):
     assert error.code == code
     assert "private upstream content" not in str(error)
     assert provider_error(None, {"code": "subscription_sharing_usage_limit_exceeded"}).status_code == 429
+    assert provider_error(403, {"code": "subscription_sharing_user_not_eligible"}).code == "account_not_eligible"
 
 
 def test_missing_connection_returns_actionable_api_error(tmp_path, monkeypatch):
     auth = ChatGPTConnection(tmp_path / "r.json")
     monkeypatch.setattr("app.main.ChatGPTConnection", lambda: auth)
     client = TestClient(create_app(client=ChatGPTClient(auth)))
-    response = client.post("/canvas/chat", json={"message": "Hello"})
+    response = client.post("/canvas/chat", json={"message": "Explain the purchase approval process"})
     assert response.status_code == 401
     assert response.json()["code"] == "connection_required"
     assert "ChatGPT Connection" in response.json()["detail"]

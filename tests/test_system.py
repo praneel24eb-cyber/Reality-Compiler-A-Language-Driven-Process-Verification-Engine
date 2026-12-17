@@ -11,7 +11,7 @@ from app.llm import ExtractionError, FakeClient, HostedClient
 from app.main import create_app
 from app.models import ProcessModel
 from app.pipeline import compile_sop
-from app.preprocessing import sentences
+from app.preprocessing import MAX_SOURCE, sentences
 
 
 @pytest.fixture
@@ -56,7 +56,7 @@ def process():
     )
 
 
-@pytest.mark.parametrize("source", ["", "  ", "x" * 30001, "bad\x00text"])
+@pytest.mark.parametrize("source", ["", "  ", "x" * (MAX_SOURCE + 1), "bad\x00text"])
 def test_invalid_source(source):
     with pytest.raises(ValueError):
         sentences(source)

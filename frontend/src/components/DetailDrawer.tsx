@@ -32,13 +32,15 @@ export default function DetailDrawer({ open, onClose, data, isEdge, names = {}, 
             animate={{ x: 0 }}
             exit={{ x: 380 }}
             transition={{ type: 'spring', damping: 28, stiffness: 300 }}
-            className="fixed top-0 right-0 z-50 h-full w-[360px] bg-white border-l border-surface-300 shadow-xl overflow-y-auto"
+            className="fixed top-0 right-0 z-50 h-full w-[min(100vw,400px)] bg-surface-50 border-l border-surface-300 shadow-xl overflow-y-auto"
+            role="dialog"
+            aria-label={isEdge ? 'Connection details' : 'Step details'}
           >
             <div className="flex items-center justify-between px-5 py-4 border-b border-surface-200">
               <h3 className="text-sm font-semibold text-ink">
                 {isEdge ? 'Connection Details' : 'Step Details'}
               </h3>
-              <button onClick={onClose} className="p-1.5 rounded-lg hover:bg-surface-200 text-muted">
+              <button autoFocus aria-label="Close details" onKeyDown={event => { if (event.key === 'Escape') onClose(); }} onClick={onClose} className="icon-button hover:bg-surface-200 text-muted">
                 <X size={16} />
               </button>
             </div>
@@ -106,7 +108,7 @@ export default function DetailDrawer({ open, onClose, data, isEdge, names = {}, 
                       className="text-xs text-primary-800 bg-primary-50 border-l-2 border-primary-300
                                  rounded-r-lg px-3 py-2 mb-2 leading-relaxed"
                     >
-                      {ledger[ref] || 'Source passage unavailable'}
+                      <strong className="block mb-1">{ref}</strong>{ledger[ref] || 'Source passage unavailable'}
                     </blockquote>
                   ))}
                 </div>

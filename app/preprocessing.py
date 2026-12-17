@@ -8,6 +8,28 @@ from app.models import Sentence
 MAX_SOURCE = 30000
 
 
+def clean_source_text(raw: str, remove_empty_lines: bool = True) -> str:
+    """Normalize excess whitespace, blank lines, and line-end spaces for token efficiency."""
+    if not raw or not raw.strip():
+        return ""
+    lines = [line.strip() for line in raw.splitlines()]
+    if remove_empty_lines:
+        # Strip all blank lines completely — maximum compactness and token savings
+        cleaned = [re.sub(r"[ \t]+", " ", line) for line in lines if line]
+    else:
+        cleaned = []
+        prev_blank = False
+        for line in lines:
+            if not line:
+                if not prev_blank:
+                    cleaned.append("")
+                    prev_blank = True
+            else:
+                cleaned.append(re.sub(r"[ \t]+", " ", line))
+                prev_blank = False
+    return "\n".join(cleaned).strip()
+
+
 def sentences(source: str) -> list[Sentence]:
     """Keep wrapped sentences together and retain exact offsets in unmodified source."""
     if not source.strip() or len(source) > MAX_SOURCE or "\x00" in source:

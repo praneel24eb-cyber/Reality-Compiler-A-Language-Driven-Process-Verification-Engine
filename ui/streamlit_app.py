@@ -8,8 +8,33 @@ import graphviz
 import httpx
 import streamlit as st
 
+import re
+
 from app.documents import pdf_pages
 from app.preprocessing import sentences
+
+
+def clean_source_text(raw: str, remove_empty_lines: bool = True) -> str:
+    """Normalize excess whitespace, blank lines, and line-end spaces for token efficiency."""
+    if not raw or not raw.strip():
+        return ""
+    lines = [line.strip() for line in raw.splitlines()]
+    if remove_empty_lines:
+        cleaned = [re.sub(r"[ \t]+", " ", line) for line in lines if line]
+    else:
+        cleaned = []
+        prev_blank = False
+        for line in lines:
+            if not line:
+                if not prev_blank:
+                    cleaned.append("")
+                    prev_blank = True
+            else:
+                cleaned.append(re.sub(r"[ \t]+", " ", line))
+                prev_blank = False
+    return "\n".join(cleaned).strip()
+
+
 from ui.api_errors import request_error
 from ui.builder import builder_page
 from ui.canvas import board_component, canvas_page
@@ -100,15 +125,17 @@ def dashboard():
 def studio():
     st.title("SOP Input Studio")
 
-    # ── Groq status banner — warn before analysis if key is missing ──────────
+    # ── LLM Provider status banner ───────────────────────────────────────────
     try:
-        groq_resp = httpx.get(BASE + "/api/groq/status", timeout=4)
-        groq_ok = groq_resp.status_code == 200 and groq_resp.json().get("connected")
+        prov = httpx.get(BASE + "/api/provider", timeout=4).json().get("provider", "groq")
+        llm_resp = httpx.get(BASE + f"/api/{prov}/status", timeout=4)
+        llm_ok = llm_resp.status_code == 200 and llm_resp.json().get("connected")
     except Exception:
-        groq_ok = False
-    if not groq_ok:
+        llm_ok = False
+        prov = "LLM"
+    if not llm_ok:
         st.warning(
-            "⚠ No Groq API key saved. Go to **API Key (Groq)** in the sidebar and enter your key before analyzing.",
+            f"⚠ No {prov.capitalize()} API key active. Go to **LLM Provider & Key** in the sidebar to configure your key.",
             icon="🔑",
         )
 
@@ -140,24 +167,28 @@ def studio():
                 )
                 st.session_state["_selected_pages"] = selected_pages
                 if st.button("Load selected pages", disabled=not selected_pages):
-                    text = "\n\n".join(pages[i - 1] for i in sorted(selected_pages))
-                    if len(text) > 30000:
+                    raw_text = "\n".join(pages[i - 1] for i in sorted(selected_pages))
+                    cleaned = clean_source_text(raw_text, remove_empty_lines=True)
+                    if len(cleaned) > 30000:
                         st.error("Select fewer pages: analysis limit is 30,000 characters.")
                     else:
-                        st.session_state["source"] = text
+                        st.session_state["source"] = cleaned
+                        st.session_state["_clean_msg"] = f"✓ Loaded and compacted {len(selected_pages)} pages ({len(cleaned)} chars)."
                         st.rerun()
                 st.caption(
-                    "Text extraction only. Review the editor for reading order and missing diagrams before analysis."
+                    "Text extraction only. Empty lines and extra whitespaces are normalized to save tokens."
                 )
             except ValueError as exc:
                 st.error(str(exc))
         elif st.button("Load uploaded text"):
             try:
-                text = upload.getvalue().decode("utf-8-sig")
-                if len(text) > 30000:
+                raw_text = upload.getvalue().decode("utf-8-sig")
+                cleaned = clean_source_text(raw_text, remove_empty_lines=True)
+                if len(cleaned) > 30000:
                     st.error("Select a shorter SOP: 30,000 character limit.")
                 else:
-                    st.session_state["source"] = text
+                    st.session_state["source"] = cleaned
+                    st.session_state["_clean_msg"] = f"✓ Uploaded and compacted text ({len(cleaned)} chars)."
                     st.rerun()
             except UnicodeDecodeError:
                 st.error("Use a UTF-8 text file.")
@@ -167,7 +198,7 @@ def studio():
         pages = pdf_pages(hbl.read_bytes())
         section = pages[9].split("Material receipt", 1)[-1]
         section = "Material receipt" + section + "\n" + pages[10].split("Sub Contract", 1)[0]
-        st.session_state["source"] = section
+        st.session_state["source"] = clean_source_text(section)
         st.info(
             "Loaded material receipt and acceptance/rejection text from PDF pages 10–11. Review before analysis. Source: https://hbl.in/purchase-manual-sop.pdf"
         )
@@ -178,8 +209,33 @@ def studio():
         st.rerun()
 
     # source is stored in session_state["source"] so it persists across tab switches
+    def _clean_callback():
+        if "source" in st.session_state and st.session_state["source"]:
+            before = len(st.session_state["source"])
+            cleaned = clean_source_text(st.session_state["source"], remove_empty_lines=True)
+            st.session_state["source"] = cleaned
+            diff = before - len(cleaned)
+            if diff > 0:
+                st.session_state["_clean_msg"] = f"✓ Cleaned! Removed {diff} characters of empty lines and excess spacing ({before} → {len(cleaned)} chars)."
+            else:
+                st.session_state["_clean_msg"] = f"✓ Already fully compact — no empty lines or excess spaces found ({len(cleaned)} chars)."
+
+    if "_clean_msg" in st.session_state:
+        msg = st.session_state.pop("_clean_msg")
+        st.toast(msg, icon="🧹")
+
     source = st.text_area("Original SOP", key="source", height=250, max_chars=30000)
-    st.caption(f"{len(source)} characters")
+
+    col_info, col_clean = st.columns([3, 1])
+    with col_info:
+        st.caption(f"{len(source)} characters (~{max(1, len(source) // 4)} tokens)")
+    with col_clean:
+        st.button(
+            "🧹 Clean extra spaces",
+            on_click=_clean_callback,
+            disabled=not source.strip(),
+            help="Compress redundant empty lines and whitespace to reduce token usage",
+        )
     if source.strip():
         try:
             with st.expander("Preview source passages"):
@@ -192,10 +248,12 @@ def studio():
     if st.button("Analyze and save", disabled=not source.strip()):
         saved = None
         error_msg = None
+        # Clean text automatically before analysis to minimize token usage
+        clean_text_payload = clean_source_text(source, remove_empty_lines=True)
         with st.spinner("Extracting and verifying workflow..."):
             try:
                 with httpx.Client(timeout=300) as client:
-                    response = client.post(BASE + "/analyses", json={"source": source, "rules": []})
+                    response = client.post(BASE + "/analyses", json={"source": clean_text_payload, "rules": []})
                     response.raise_for_status()
                     saved = response.json()
             except (httpx.HTTPError, ValueError) as exc:
@@ -433,7 +491,7 @@ st.navigation(
     [
         st.Page(canvas_page, title="AI Canvas", icon=":material/dashboard_customize:"),
         st.Page(builder_page, title="Workflow Builder", icon=":material/add_circle:"),
-        st.Page(connection_page, title="API Key (Groq)", icon=":material/key:"),
+        st.Page(connection_page, title="LLM Provider & Key", icon=":material/key:"),
         st.Page(dashboard, title="Executive Dashboard", icon=":material/space_dashboard:"),
         input_page,
         st.Page(inspector, title="Extraction Inspector", icon=":material/find_in_page:"),

@@ -12,10 +12,59 @@ from app.models import ProcessModel, Sentence
 
 ResponseType = TypeVar("ResponseType", bound=BaseModel)
 
-# Runtime-only in-memory Groq key store – never written to disk or logs.
+# Runtime-only in-memory key stores – never written to disk or logs.
+_gemini_runtime_key: str | None = None
+_gemini_runtime_model: str | None = None
+
 _groq_runtime_key: str | None = None
 _groq_runtime_model: str | None = None
 _groq_cached_models: list[dict] = []
+
+_active_provider: str = os.getenv("LLM_PROVIDER", "groq")
+
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
+GEMINI_DEFAULT_MODEL = "gemini-3.8-flash"
+
+GEMINI_MODELS: list[dict] = [
+    {"id": "gemini-3.8-flash", "label": "Gemini 3.8 Flash (Latest Flagship, 1M TPM)"},
+    {"id": "gemini-3.5-flash", "label": "Gemini 3.5 Flash"},
+    {"id": "gemini-flash-latest", "label": "Gemini Flash (Auto-latest)"},
+    {"id": "gemini-3.1-pro-preview", "label": "Gemini 3.1 Pro Preview"},
+]
+
+
+def set_active_provider(provider: str) -> None:
+    global _active_provider
+    _active_provider = provider.lower()
+
+
+def get_active_provider() -> str:
+    return _active_provider
+
+
+def set_gemini_key(api_key: str | None, model: str | None = None) -> None:
+    """Store the Gemini key and model in process memory only. Never logged or persisted."""
+    global _gemini_runtime_key, _gemini_runtime_model
+    if api_key and api_key.strip():
+        _gemini_runtime_key = api_key.strip()
+    if model and model.strip():
+        _gemini_runtime_model = model.strip()
+
+
+def clear_gemini_key() -> None:
+    global _gemini_runtime_key, _gemini_runtime_model
+    _gemini_runtime_key = None
+    _gemini_runtime_model = None
+
+
+def gemini_status() -> dict:
+    has_key = bool(_gemini_runtime_key or os.getenv("GEMINI_API_KEY") or os.getenv("LLM_API_KEY"))
+    return {
+        "connected": has_key,
+        "model": _gemini_runtime_model or os.getenv("LLM_MODEL") or GEMINI_DEFAULT_MODEL,
+        "models": GEMINI_MODELS,
+    }
+
 
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 GROQ_DEFAULT_MODEL = os.getenv("LLM_MODEL", "openai/gpt-oss-120b")
@@ -168,6 +217,26 @@ class HostedClient:
         return _call_openai_compat(base, key, model, prompt, data, schema)
 
 
+class GeminiClient:
+    """Google Gemini via OpenAI-compatible Chat Completions with runtime key."""
+
+    def extract(self, ledger: list[Sentence]) -> ProcessModel:
+        return self.structured(
+            PROMPT, {"sentences": [s.model_dump() for s in ledger]}, ProcessModel
+        )
+
+    def structured(self, prompt: str, data: dict, schema: type[ResponseType]) -> ResponseType:
+        key = _gemini_runtime_key or os.getenv("GEMINI_API_KEY") or os.getenv("LLM_API_KEY", "")
+        model = _gemini_runtime_model or os.getenv("LLM_MODEL", GEMINI_DEFAULT_MODEL)
+        if not key:
+            raise ExtractionError(
+                "No Gemini API key set. Open the API Key page and enter your key.",
+                code="connection_required",
+                status_code=401,
+            )
+        return _call_openai_compat(GEMINI_BASE_URL, key, model, prompt, data, schema)
+
+
 class GroqClient:
     """Groq-hosted LLM via OpenAI-compatible Chat Completions with runtime key."""
 
@@ -186,6 +255,22 @@ class GroqClient:
                 status_code=401,
             )
         return _call_openai_compat(GROQ_BASE_URL, key, model, prompt, data, schema)
+
+
+class UnifiedClient:
+    """Dynamically dispatches to the active runtime provider (Groq or Gemini)."""
+
+    def extract(self, ledger: list[Sentence]) -> ProcessModel:
+        return self._client().extract(ledger)
+
+    def structured(self, prompt: str, data: dict, schema: type[ResponseType]) -> ResponseType:
+        return self._client().structured(prompt, data, schema)
+
+    def _client(self) -> LLMClient:
+        prov = _active_provider.lower()
+        if prov in {"gemini", "google"}:
+            return GeminiClient()
+        return GroqClient()
 
 
 def _call_openai_compat(
@@ -216,6 +301,22 @@ def _call_openai_compat(
                     json=payload,
                     headers={"Authorization": f"Bearer {key}"},
                 )
+                if response.status_code == 503:
+                    err_msg = "Provider is currently experiencing temporary high demand (503). Please try again in a moment, or switch providers."
+                    try:
+                        err_json = response.json()
+                        if isinstance(err_json, list) and err_json:
+                            err_json = err_json[0]
+                        if isinstance(err_json, dict) and "error" in err_json:
+                            err_detail = err_json["error"]
+                            if isinstance(err_detail, dict) and "message" in err_detail:
+                                err_msg = f"Provider unavailable (503): {err_detail['message']}"
+                    except Exception:
+                        pass
+                    if attempt == 2:
+                        raise ExtractionError(err_msg, status_code=503)
+                    time.sleep(1.0 * (2**attempt))
+                    continue
                 if (response.status_code == 429 or response.status_code >= 500) and attempt < 2:
                     time.sleep(0.5 * (2**attempt))
                     continue
@@ -238,8 +339,14 @@ def _call_openai_compat(
                     err_msg = "Provider rejected the extraction request"
                     try:
                         err_json = response.json()
-                        if "error" in err_json and "message" in err_json["error"]:
-                            err_msg = f"Provider rejected request: {err_json['error']['message']}"
+                        if isinstance(err_json, list) and err_json:
+                            err_json = err_json[0]
+                        if isinstance(err_json, dict) and "error" in err_json:
+                            err_detail = err_json["error"]
+                            if isinstance(err_detail, dict) and "message" in err_detail:
+                                err_msg = f"Provider rejected request: {err_detail['message']}"
+                            elif isinstance(err_detail, str):
+                                err_msg = f"Provider rejected request: {err_detail}"
                     except Exception:
                         pass
                     raise ExtractionError(err_msg, status_code=response.status_code)

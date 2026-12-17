@@ -36,11 +36,18 @@ from app.database import Base, SavedAnalysis, SavedDraft, SavedScenario, make_en
 from app.engine import Analysis, Rule, Scenario, graph, simulate
 from app.llm import (
     ExtractionError,
+    GeminiClient,
     GroqClient,
     HostedClient,
     LLMClient,
+    UnifiedClient,
+    clear_gemini_key,
     clear_groq_key,
+    gemini_status,
+    get_active_provider,
     groq_status,
+    set_active_provider,
+    set_gemini_key,
     set_groq_key,
 )
 from app.models import Contract
@@ -77,17 +84,26 @@ def create_app(client: LLMClient | None = None, engine=None) -> FastAPI:
     db = engine if engine is not None else make_engine()
     Base.metadata.create_all(db)
     connection = ChatGPTConnection()
-    local_chatgpt = client is None and os.getenv("LLM_PROVIDER", "groq") == "chatgpt"
-    use_groq = client is None and os.getenv("LLM_PROVIDER", "groq") == "groq"
+    provider = os.getenv("LLM_PROVIDER", "groq").lower()
+    set_active_provider(provider)
+    local_chatgpt = client is None and provider == "chatgpt"
     llm = (
         client
         if client is not None
-        else (ChatGPTClient(connection) if local_chatgpt else (GroqClient() if use_groq else HostedClient()))
+        else (ChatGPTClient(connection) if local_chatgpt else UnifiedClient())
     )
 
-    # Auto-seed Groq runtime key from env so the key survives backend restarts
-    if use_groq and os.getenv("LLM_API_KEY"):
-        set_groq_key(os.getenv("LLM_API_KEY"), os.getenv("LLM_MODEL"))
+    # Auto-seed runtime keys from env
+    env_key = os.getenv("LLM_API_KEY")
+    if env_key:
+        if env_key.startswith("gsk_"):
+            set_groq_key(env_key, os.getenv("LLM_MODEL"))
+        else:
+            set_gemini_key(env_key, os.getenv("LLM_MODEL"))
+    if os.getenv("GEMINI_API_KEY"):
+        set_gemini_key(os.getenv("GEMINI_API_KEY"))
+    if os.getenv("GROQ_API_KEY"):
+        set_groq_key(os.getenv("GROQ_API_KEY"))
 
     @api.middleware("http")
     async def safe_request(request: Request, call_next):
@@ -206,18 +222,47 @@ def create_app(client: LLMClient | None = None, engine=None) -> FastAPI:
         connection.disconnect()
         return connection.status()
 
-    # ── Groq API key management (runtime memory only, never persisted) ──
+    # ── Provider & Key management (runtime memory only, never persisted) ──
 
-    class GroqKeyRequest(Contract):
+    class KeyRequest(Contract):
         api_key: str | None = Field(default=None, max_length=500)
         model: str | None = None
+
+    class ProviderSelection(Contract):
+        provider: str
+
+    @api.get("/api/provider")
+    def get_provider_endpoint():
+        return {"provider": get_active_provider()}
+
+    @api.post("/api/provider/select")
+    def set_provider_endpoint(selection: ProviderSelection):
+        set_active_provider(selection.provider)
+        return {"provider": get_active_provider()}
+
+    @api.get("/api/gemini/status")
+    @api.get("/api/llm/status")
+    def gemini_key_status():
+        return gemini_status()
+
+    @api.post("/api/gemini/key")
+    @api.post("/api/llm/key")
+    def set_gemini_api_key(request: KeyRequest):
+        set_gemini_key(request.api_key, request.model)
+        return gemini_status()
+
+    @api.delete("/api/gemini/key")
+    @api.delete("/api/llm/key")
+    def clear_gemini_api_key():
+        clear_gemini_key()
+        return gemini_status()
 
     @api.get("/api/groq/status")
     def groq_key_status():
         return groq_status()
 
     @api.post("/api/groq/key")
-    def set_groq_api_key(request: GroqKeyRequest):
+    def set_groq_api_key(request: KeyRequest):
         set_groq_key(request.api_key, request.model)
         return groq_status()
 
